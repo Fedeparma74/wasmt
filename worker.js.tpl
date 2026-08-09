@@ -3,7 +3,7 @@ import init, * as wasmPkg from '__WASMT_WASM_PKG__';
 self.onmessage = async event => {
     const [module, memory, ptr, isAsync] = event.data;
 
-    const initialised = await init(module, memory).catch(err => {
+    const initialised = await init({ module_or_path: module, memory }).catch(err => {
         setTimeout(() => { throw err; });
         throw err;
     });
