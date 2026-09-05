@@ -10,6 +10,20 @@ fn main() {
     let dest_path = manifest_dir.join("worker.js");
 
     println!("cargo:rerun-if-changed={}", tpl_path.display());
+    // The generated file sits in the source tree, shared by every build of
+    // this crate on this machine. If another build rewrites it, this one must
+    // regenerate it and recompile, or wasm-bindgen bundles the other build's
+    // import line.
+    println!("cargo:rerun-if-changed={}", dest_path.display());
+
+    // Only a wasm32 build bundles worker.js (through the `module` snippet
+    // in `worker.rs`). A native build of a dependent crate must not rewrite
+    // the file with its own package name and hand that to the next wasm
+    // build; it only has to make sure the snippet path resolves.
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    if target_arch != "wasm32" && dest_path.exists() {
+        return;
+    }
 
     let pkg_name = match std::env::var("WASMT_WASM_PKG") {
         Ok(name) if !name.is_empty() => name,
