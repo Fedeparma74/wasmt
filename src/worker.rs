@@ -22,11 +22,18 @@ extern "C" {
     fn include_worker();
 }
 
-pub fn spawn_blocking(f: impl FnOnce() + 'static) -> web_sys::Worker {
+/// What a worker that blocks runs. It moves to the worker, so it is [`Send`].
+type BlockingJob = Box<dyn FnOnce() + Send>;
+
+/// What a worker that runs a future calls, there, to build that future. It
+/// moves to the worker, so it is [`Send`]; the future it builds stays there.
+type AsyncJob = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()>>> + Send>;
+
+pub fn spawn_blocking(f: impl FnOnce() + Send + 'static) -> web_sys::Worker {
     // 1. Prepare the pointer to the work to be executed
     //    Double-boxing because `dyn FnOnce` is unsized and so `Box<dyn FnOnce()>` has
     //    an undefined layout (although I think in practice its a pointer and a length?).
-    let ptr = Box::into_raw(Box::new(Box::new(f) as Box<dyn FnOnce()>));
+    let ptr = Box::into_raw(Box::new(Box::new(f) as BlockingJob));
 
     // 2. Get references to the WASM module and memory
     //    These are provided by the main thread (wasm-bindgen magic)
@@ -52,14 +59,11 @@ pub fn spawn_blocking(f: impl FnOnce() + 'static) -> web_sys::Worker {
     }
 }
 
-pub fn spawn<F>(future: F) -> web_sys::Worker
-where
-    F: Future<Output = ()> + 'static,
-{
+pub fn spawn(
+    build: impl FnOnce() -> Pin<Box<dyn Future<Output = ()>>> + Send + 'static,
+) -> web_sys::Worker {
     // 1. Prepare the pointer to the work to be executed
-    let ptr = Box::into_raw(Box::new(
-        Box::pin(future) as Pin<Box<dyn Future<Output = ()>>>
-    ));
+    let ptr = Box::into_raw(Box::new(Box::new(build) as AsyncJob));
 
     // 2. Get references to the WASM module and memory
     //    These are provided by the main thread (wasm-bindgen magic)
@@ -79,7 +83,7 @@ where
                 &"JavaScript failed to spawn worker or post message. Cleaning up Rust pointer."
                     .into(),
             );
-            std::mem::drop(unsafe { Box::from_raw(ptr) }); // Clean up the Box<Pin<Box<dyn Future>>>
+            std::mem::drop(unsafe { Box::from_raw(ptr) }); // Clean up the Box<dyn FnOnce()>
             panic!("Failed to spawn worker: {:?}", err);
         }
     }
@@ -87,14 +91,14 @@ where
 
 #[wasm_bindgen]
 pub fn worker_entry_point(ptr: u32) {
-    let work = unsafe { Box::from_raw(ptr as *mut Box<dyn FnOnce()>) };
+    let work = unsafe { Box::from_raw(ptr as *mut BlockingJob) };
     (*work)();
 }
 
 #[wasm_bindgen]
 pub async fn async_worker_entry_point(ptr: u32) {
-    let work = unsafe { Box::from_raw(ptr as *mut Pin<Box<dyn Future<Output = ()>>>) };
-    (*work).await;
+    let build = unsafe { Box::from_raw(ptr as *mut AsyncJob) };
+    (*build)().await;
 }
 
 #[cfg(test)]
@@ -108,8 +112,10 @@ mod tests {
 
     #[wasm_bindgen_test]
     fn test_spawn() {
-        let worker = spawn(async {
-            assert!(js_sys::global().dyn_into::<WorkerGlobalScope>().is_ok());
+        let worker = spawn(|| {
+            Box::pin(async {
+                assert!(js_sys::global().dyn_into::<WorkerGlobalScope>().is_ok());
+            })
         });
 
         assert!(worker.is_object());

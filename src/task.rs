@@ -10,14 +10,26 @@ use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
 ))]
 use crate::worker;
 
+/// Runs `f` on a new Web Worker and returns a handle to its result.
+///
+/// `f` may block its worker, for example in [`sleep_blocking`](crate::time::sleep_blocking),
+/// and the worker stops once `f` returns. `f` and its result cross threads, so
+/// both must be [`Send`]:
+///
+/// ```compile_fail,E0277
+/// let local = std::rc::Rc::new(1);
+/// wasmt::task::spawn_blocking(move || *local);
+/// ```
+///
+/// Available only with the `atomics` target feature, which workers need.
 #[cfg(all(
     target_feature = "atomics",
     target_feature = "bulk-memory",
     target_feature = "mutable-globals"
 ))]
-pub fn spawn_blocking<T>(f: impl FnOnce() -> T + 'static) -> blocking::JoinHandle<T>
+pub fn spawn_blocking<T>(f: impl FnOnce() -> T + Send + 'static) -> blocking::JoinHandle<T>
 where
-    T: 'static,
+    T: Send + 'static,
 {
     let (tx, rx) = futures::channel::oneshot::channel();
     worker::spawn_blocking(move || {
@@ -26,41 +38,85 @@ where
     blocking::JoinHandle { rx }
 }
 
-#[cfg(all(
-    target_feature = "atomics",
-    target_feature = "bulk-memory",
-    target_feature = "mutable-globals"
-))]
+/// Runs `future` on a new Web Worker and returns a handle to its output.
+///
+/// The future moves to the worker, so it must be [`Send`], and so must its
+/// output:
+///
+/// ```compile_fail,E0277
+/// let local = std::rc::Rc::new(1);
+/// wasmt::task::spawn(std::future::ready(local));
+/// ```
+///
+/// A future that holds values bound to one thread is built on its worker with
+/// [`spawn_pinned`] instead:
+///
+/// ```no_run
+/// let handle = wasmt::task::spawn_pinned(|| {
+///     let local = std::rc::Rc::new(1);
+///     async move { *local }
+/// });
+/// ```
+///
+/// The worker stops once the future completes, as with [`spawn_pinned`].
 pub fn spawn<F>(future: F) -> r#async::JoinHandle<F::Output>
 where
-    F: Future + 'static,
-    F::Output: 'static,
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
 {
-    let (tx, rx) = futures::channel::oneshot::channel();
-    let (abort_handle, abort_registration) = AbortHandle::new_pair();
-    let abortable_future = Abortable::new(future, abort_registration);
-    worker::spawn(async move {
-        if let Ok(result) = abortable_future.await {
-            tx.send(result).ok();
-        }
-    });
-    r#async::JoinHandle {
-        abort_handle,
-        aborted: false,
-        rx,
-    }
+    spawn_pinned(move || future)
 }
-#[cfg(any(
-    not(target_feature = "atomics"),
-    not(target_feature = "bulk-memory"),
-    not(target_feature = "mutable-globals")
-))]
-pub fn spawn<F>(future: F) -> r#async::JoinHandle<F::Output>
+
+/// Runs the future that `f` returns on a new Web Worker, and returns a handle
+/// to its output.
+///
+/// `f` is called on the worker when the task starts, so the future it returns
+/// is made there and stays there: it need not be [`Send`], and may hold values
+/// bound to that thread. Only `f` and the output cross threads.
+///
+/// The worker shares this module and its memory. It stops once the future
+/// completes, and the tasks the future started on it with [`spawn_local`] stop
+/// with it, without being dropped.
+///
+/// Without the `atomics` target feature there are no workers: `f` is called on
+/// the current thread when the task starts, and the future runs there, as with
+/// [`spawn_local`].
+pub fn spawn_pinned<F, Fut>(f: F) -> r#async::JoinHandle<Fut::Output>
 where
-    F: Future + 'static,
-    F::Output: 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future + 'static,
+    Fut::Output: Send + 'static,
 {
-    spawn_local(future)
+    #[cfg(all(
+        target_feature = "atomics",
+        target_feature = "bulk-memory",
+        target_feature = "mutable-globals"
+    ))]
+    {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let (abort_handle, abort_registration) = AbortHandle::new_pair();
+        worker::spawn(move || {
+            let future = Abortable::new(f(), abort_registration);
+            Box::pin(async move {
+                if let Ok(output) = future.await {
+                    tx.send(output).ok();
+                }
+            })
+        });
+        r#async::JoinHandle {
+            abort_handle,
+            aborted: false,
+            rx,
+        }
+    }
+    #[cfg(not(all(
+        target_feature = "atomics",
+        target_feature = "bulk-memory",
+        target_feature = "mutable-globals"
+    )))]
+    {
+        spawn_local(async move { f().await })
+    }
 }
 
 #[wasm_bindgen(js_name = "spawnLocal")]
@@ -73,19 +129,10 @@ pub fn js_spawn_local(promise: Promise) -> r#async::JsJoinHandle {
     r#async::JsJoinHandle { handle }
 }
 
-#[cfg(all(
-    target_feature = "atomics",
-    target_feature = "bulk-memory",
-    target_feature = "mutable-globals"
-))]
-#[wasm_bindgen(js_name = "spawn")]
-/// Runs a `Promise` on a new worker thread.
-pub fn js_spawn(promise: Promise) -> r#async::JsJoinHandle {
-    let future = wasm_bindgen_futures::JsFuture::from(promise);
-    let handle = spawn(future);
-    r#async::JsJoinHandle { handle }
-}
-
+/// Runs `future` on the current thread and returns a handle to its output.
+///
+/// The future runs on this thread's event loop, through `wasm_bindgen_futures`,
+/// so it need not be [`Send`].
 pub fn spawn_local<F>(future: F) -> r#async::JoinHandle<F::Output>
 where
     F: Future + 'static,
@@ -262,6 +309,46 @@ mod tests {
         assert_eq!(handle.join().await.unwrap(), 1);
         let end = PERFORMANCE.with(|performance| performance.now());
         assert!(end - start >= 100.0);
+    }
+
+    #[wasm_bindgen_test]
+    async fn test_spawn_pinned_calls_f_on_the_task() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let called = Arc::new(AtomicBool::new(false));
+        let handle = spawn_pinned({
+            let called = called.clone();
+            move || {
+                called.store(true, Ordering::SeqCst);
+                async { 1 }
+            }
+        });
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(handle.join().await.unwrap(), 1);
+        assert!(called.load(Ordering::SeqCst));
+    }
+
+    #[wasm_bindgen_test]
+    async fn test_spawn_pinned_builds_the_future_on_its_worker() {
+        let handle = spawn_pinned(|| {
+            let built_on_a_worker = crate::utils::is_worker_scope();
+            // Bound to the thread that makes it, and held across an await.
+            let local = std::rc::Rc::new(std::cell::Cell::new(1));
+            async move {
+                time::sleep(Duration::from_millis(10)).await;
+                local.set(local.get() + 1);
+                (built_on_a_worker, local.get())
+            }
+        });
+        let workers = cfg!(all(
+            target_feature = "atomics",
+            target_feature = "bulk-memory",
+            target_feature = "mutable-globals"
+        ));
+        assert_eq!(handle.join().await.unwrap(), (workers, 2));
     }
 
     #[wasm_bindgen_test]

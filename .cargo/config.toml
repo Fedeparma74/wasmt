@@ -21,6 +21,25 @@ rustflags = [
     '-C',
     'link-arg=--export=__tls_base',
 ]
+# Doctests build as the crate does, so they see the same API.
+rustdocflags = [
+    '-C',
+    'target-feature=+atomics,+bulk-memory,+mutable-globals',
+    '-C',
+    'link-arg=--shared-memory',
+    '-C',
+    'link-arg=--import-memory',
+    '-C',
+    'link-arg=--max-memory=4294967296',
+    '-C',
+    'link-arg=--export=__wasm_init_tls',
+    '-C',
+    'link-arg=--export=__tls_size',
+    '-C',
+    'link-arg=--export=__tls_align',
+    '-C',
+    'link-arg=--export=__tls_base',
+]
 
 [env]
 # When building wasmt DIRECTLY (not as a dependency), set this to the
