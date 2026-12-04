@@ -1,6 +1,9 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use wasm_bindgen::prelude::{Closure, JsValue, wasm_bindgen};
+
+use crate::stats::Record;
 
 #[wasm_bindgen(module = "/workerSpawner.js")]
 extern "C" {
@@ -30,6 +33,20 @@ type BlockingJob = Box<dyn FnOnce() + Send>;
 /// moves to the worker, so it is [`Send`]; the future it builds stays there.
 type AsyncJob = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()>>> + Send>;
 
+/// What a worker runs, with the record it keeps of itself.
+struct Job<F> {
+    record: Arc<Record>,
+    run: F,
+}
+
+/// Wraps `on_end` so that it first records the worker's end in `record`.
+fn record_end(record: Arc<Record>, on_end: impl FnOnce(bool) + 'static) -> impl FnOnce(bool) {
+    move |panicked| {
+        record.end(panicked);
+        on_end(panicked);
+    }
+}
+
 /// Spawns a worker that runs `f`. `on_end` is called on this thread once the
 /// worker has ended, with `true` if it stopped before `f` returned.
 pub fn spawn_blocking(
@@ -37,9 +54,12 @@ pub fn spawn_blocking(
     on_end: impl FnOnce(bool) + 'static,
 ) -> web_sys::Worker {
     // 1. Prepare the pointer to the work to be executed
-    //    Double-boxing because `dyn FnOnce` is unsized and so `Box<dyn FnOnce()>` has
-    //    an undefined layout (although I think in practice its a pointer and a length?).
-    let ptr = Box::into_raw(Box::new(Box::new(f) as BlockingJob));
+    //    `Job` is sized, so a pointer to it is a plain address.
+    let record = Record::spawn(true);
+    let ptr = Box::into_raw(Box::new(Job {
+        record: record.clone(),
+        run: Box::new(f) as BlockingJob,
+    }));
 
     // 2. Get references to the WASM module and memory
     //    These are provided by the main thread (wasm-bindgen magic)
@@ -50,7 +70,7 @@ pub fn spawn_blocking(
     //    and send the initial data. 'catch' in #[wasm_bindgen] intercepts JS errors
     //    and converts them to JsValue errors in Rust.
     //    If the worker creation or message sending fails, we need to clean up the pointer.
-    let on_end = Closure::once_into_js(on_end);
+    let on_end = Closure::once_into_js(record_end(record.clone(), on_end));
     match spawn_worker_and_send_data(&module_val, &memory_val, ptr as u32, false, &on_end) {
         Ok(worker) => worker,
         Err(err) => {
@@ -60,7 +80,8 @@ pub fn spawn_blocking(
                 &"JavaScript failed to spawn worker or post message. Cleaning up Rust pointer."
                     .into(),
             );
-            std::mem::drop(unsafe { Box::from_raw(ptr) }); // Clean up the Box<dyn FnOnce()>
+            std::mem::drop(unsafe { Box::from_raw(ptr) }); // Clean up the job
+            record.end(true);
             panic!("Failed to spawn worker: {:?}", err);
         }
     }
@@ -74,7 +95,11 @@ pub fn spawn(
     on_end: impl FnOnce(bool) + 'static,
 ) -> web_sys::Worker {
     // 1. Prepare the pointer to the work to be executed
-    let ptr = Box::into_raw(Box::new(Box::new(build) as AsyncJob));
+    let record = Record::spawn(false);
+    let ptr = Box::into_raw(Box::new(Job {
+        record: record.clone(),
+        run: Box::new(build) as AsyncJob,
+    }));
 
     // 2. Get references to the WASM module and memory
     //    These are provided by the main thread (wasm-bindgen magic)
@@ -85,7 +110,7 @@ pub fn spawn(
     //    and send the initial data. 'catch' in #[wasm_bindgen] intercepts JS errors
     //    and converts them to JsValue errors in Rust.
     //    If the worker creation or message sending fails, we need to clean up the pointer.
-    let on_end = Closure::once_into_js(on_end);
+    let on_end = Closure::once_into_js(record_end(record.clone(), on_end));
     match spawn_worker_and_send_data(&module_val, &memory_val, ptr as u32, true, &on_end) {
         Ok(worker) => worker,
         Err(err) => {
@@ -95,7 +120,8 @@ pub fn spawn(
                 &"JavaScript failed to spawn worker or post message. Cleaning up Rust pointer."
                     .into(),
             );
-            std::mem::drop(unsafe { Box::from_raw(ptr) }); // Clean up the Box<dyn FnOnce()>
+            std::mem::drop(unsafe { Box::from_raw(ptr) }); // Clean up the job
+            record.end(true);
             panic!("Failed to spawn worker: {:?}", err);
         }
     }
@@ -103,14 +129,25 @@ pub fn spawn(
 
 #[wasm_bindgen]
 pub fn worker_entry_point(ptr: u32) {
-    let work = unsafe { Box::from_raw(ptr as *mut BlockingJob) };
-    (*work)();
+    let job = unsafe { Box::from_raw(ptr as *mut Job<BlockingJob>) };
+    let Job { record, run } = *job;
+    record.start();
+    run();
 }
 
 #[wasm_bindgen]
 pub async fn async_worker_entry_point(ptr: u32) {
-    let build = unsafe { Box::from_raw(ptr as *mut AsyncJob) };
-    (*build)().await;
+    let job = unsafe { Box::from_raw(ptr as *mut Job<AsyncJob>) };
+    let Job { record, run: build } = *job;
+    record.start();
+    let task = build();
+    match record.heartbeat() {
+        // The heartbeat stops when the task completes.
+        Some(every) => {
+            futures::future::select(task, std::pin::pin!(record.beat(every))).await;
+        }
+        None => task.await,
+    }
 }
 
 #[cfg(test)]

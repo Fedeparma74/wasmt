@@ -451,28 +451,11 @@ mod tests {
         let task = spawn(async { 1 });
         let blocking = spawn_blocking(|| 1);
         // Their outputs wait unread.
-        let finished = holds_within_a_second(|| task.is_finished() && blocking.is_finished());
+        let finished =
+            crate::tests::holds_within_a_second(|| task.is_finished() && blocking.is_finished());
         assert!(finished.await);
         assert_eq!(task.join().await, Ok(1));
         assert_eq!(blocking.join().await, Ok(1));
-    }
-
-    /// Whether `condition` holds within a second, checked again after each
-    /// millisecond.
-    #[cfg(all(
-        target_feature = "atomics",
-        target_feature = "bulk-memory",
-        target_feature = "mutable-globals"
-    ))]
-    async fn holds_within_a_second(condition: impl Fn() -> bool) -> bool {
-        let start = PERFORMANCE.with(|performance| performance.now());
-        while !condition() {
-            if PERFORMANCE.with(|performance| performance.now()) - start > 1000.0 {
-                return false;
-            }
-            time::sleep(Duration::from_millis(1)).await;
-        }
-        true
     }
 
     /// Panics, which under `panic = "abort"` traps the thread it runs on.
