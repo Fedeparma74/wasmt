@@ -10,3 +10,33 @@ mod worker;
 
 #[cfg(not(target_arch = "wasm32"))]
 compile_error!("This crate can only be compiled for wasm32-unknown-unknown target");
+
+#[cfg(test)]
+mod tests {
+    use wasm_bindgen::JsCast as _;
+    use wasm_bindgen_test::*;
+
+    wasm_bindgen_test_configure!(run_in_browser);
+
+    /// The API is for Rust only: the module exports none of its functions or
+    /// types to JavaScript.
+    #[wasm_bindgen_test]
+    fn test_exports_no_javascript_api() {
+        let module = wasm_bindgen::module().unchecked_into::<js_sys::WebAssembly::Module>();
+        let exported: Vec<String> = js_sys::WebAssembly::Module::exports(&module)
+            .iter()
+            .filter_map(|export| {
+                js_sys::Reflect::get(&export, &"name".into())
+                    .ok()?
+                    .as_string()
+            })
+            .filter(|name| {
+                let name = name.to_lowercase();
+                ["spawn", "sleep", "joinhandle"]
+                    .iter()
+                    .any(|api| name.starts_with(api))
+            })
+            .collect();
+        assert!(exported.is_empty(), "exported to JavaScript: {exported:?}");
+    }
+}

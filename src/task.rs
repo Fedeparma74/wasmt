@@ -3,7 +3,6 @@ use futures::{
     future::{AbortHandle, Abortable},
     task::AtomicWaker,
 };
-use js_sys::Promise;
 use std::{
     future::Future,
     pin::Pin,
@@ -13,7 +12,7 @@ use std::{
     },
     task::{Context, Poll},
 };
-use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
+use wasm_bindgen::JsValue;
 
 #[cfg(all(
     target_feature = "atomics",
@@ -45,11 +44,10 @@ where
 {
     let (tx, rx) = oneshot::channel();
     let state = Arc::new(TaskState::default());
+    let task_state = state.clone();
     let worker_state = state.clone();
     worker::spawn_blocking(
-        move || {
-            tx.send(f()).ok();
-        },
+        move || task_state.complete(tx, f()),
         move |panicked| worker_state.end(panicked),
     );
     blocking::JoinHandle { rx, state }
@@ -113,13 +111,14 @@ where
         let (tx, rx) = oneshot::channel();
         let (abort_handle, abort_registration) = AbortHandle::new_pair();
         let state = Arc::new(TaskState::default());
+        let task_state = state.clone();
         let worker_state = state.clone();
         worker::spawn(
             move || {
                 let future = Abortable::new(f(), abort_registration);
                 Box::pin(async move {
                     if let Ok(output) = future.await {
-                        tx.send(output).ok();
+                        task_state.complete(tx, output);
                     }
                 })
             },
@@ -142,16 +141,6 @@ where
     }
 }
 
-#[wasm_bindgen(js_name = "spawnLocal")]
-/// Runs a `Promise` on the current thread.
-/// The promise will be scheduled to run in the background and cannot contain any stack references.
-/// The promise will always be run on the next microtask tick.
-pub fn js_spawn_local(promise: Promise) -> r#async::JsJoinHandle {
-    let future = wasm_bindgen_futures::JsFuture::from(promise);
-    let handle = spawn_local(future);
-    r#async::JsJoinHandle { handle }
-}
-
 /// Runs `future` on the current thread and returns a handle to its output.
 ///
 /// The future runs on this thread's event loop, through `wasm_bindgen_futures`,
@@ -164,22 +153,27 @@ where
     let (tx, rx) = oneshot::channel();
     let (abort_handle, abort_registration) = AbortHandle::new_pair();
     let abortable_future = Abortable::new(future, abort_registration);
+    let state = Arc::new(TaskState::default());
+    let task_state = state.clone();
     wasm_bindgen_futures::spawn_local(async move {
-        if let Ok(result) = abortable_future.await {
-            tx.send(result).ok();
+        if let Ok(output) = abortable_future.await {
+            task_state.complete(tx, output);
         }
     });
     r#async::JoinHandle {
         abort_handle,
         aborted: false,
         rx,
-        state: Arc::default(),
+        state,
     }
 }
 
 /// What a task shares with its handle, beside the channel of its output.
 #[derive(Default)]
 pub(crate) struct TaskState {
+    /// Set once the task has ended: once it has sent its output, or once its
+    /// worker has stopped first.
+    finished: AtomicBool,
     /// Set once the task's worker has stopped before the task completed.
     panicked: AtomicBool,
     /// The task's joiner, woken when `panicked` is set.
@@ -187,8 +181,14 @@ pub(crate) struct TaskState {
 }
 
 impl TaskState {
+    /// Sends the task's output on `tx`, and marks the task finished.
+    fn complete<T>(&self, tx: oneshot::Sender<T>, output: T) {
+        tx.send(output).ok();
+        self.finished.store(true, Ordering::Release);
+    }
+
     /// Records how the task's worker ended: `panicked` if it stopped before the
-    /// task completed, which wakes the task's joiner.
+    /// task completed, which ends the task and wakes its joiner.
     #[cfg_attr(
         not(all(
             target_feature = "atomics",
@@ -200,8 +200,14 @@ impl TaskState {
     pub(crate) fn end(&self, panicked: bool) {
         if panicked {
             self.panicked.store(true, Ordering::Release);
+            self.finished.store(true, Ordering::Release);
             self.joiner.wake();
         }
+    }
+
+    /// Whether the task has ended.
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
     }
 
     /// Polls for the task's output on `rx`: `None` once it can no longer come,
@@ -224,8 +230,6 @@ impl TaskState {
 }
 
 pub mod r#async {
-    use futures::{future::FusedFuture, stream::AbortHandle};
-
     use super::*;
 
     pub struct JoinHandle<T> {
@@ -260,39 +264,16 @@ pub mod r#async {
             self.rx.close();
         }
 
+        /// Whether the task has ended, so that [`join`](Self::join) would not
+        /// wait: it has completed, even if its output is still unread, it was
+        /// aborted through this handle, or its worker stopped first.
         pub fn is_finished(&self) -> bool {
-            self.rx.is_terminated()
-        }
-    }
-
-    #[wasm_bindgen(js_name = "JoinHandle")]
-    pub struct JsJoinHandle {
-        pub(crate) handle: JoinHandle<Result<JsValue, JsValue>>,
-    }
-
-    #[wasm_bindgen(js_class = "JoinHandle")]
-    impl JsJoinHandle {
-        /// Awaits the result of the task on the current thread.
-        #[wasm_bindgen]
-        pub async fn join(self) -> Result<JsValue, JsValue> {
-            match self.handle.join().await {
-                Ok(Ok(value)) => Ok(value),
-                Ok(Err(err)) => Err(err),
-                Err(err) => Err(JsValue::from_str(&err.to_string())),
-            }
-        }
-
-        /// Aborts the task.
-        #[wasm_bindgen]
-        pub fn abort(&mut self) {
-            self.handle.abort();
+            self.aborted || self.state.is_finished()
         }
     }
 }
 
 pub mod blocking {
-    use futures::future::FusedFuture;
-
     use super::*;
 
     pub struct JoinHandle<T> {
@@ -312,8 +293,11 @@ pub mod blocking {
                 .ok_or(JoinError::Panic)
         }
 
+        /// Whether the task has ended, so that [`join`](Self::join) would not
+        /// wait: it has completed, even if its result is still unread, or its
+        /// worker stopped first.
         pub fn is_finished(&self) -> bool {
-            self.rx.is_terminated()
+            self.state.is_finished()
         }
     }
 }
@@ -440,6 +424,55 @@ mod tests {
             target_feature = "mutable-globals"
         ));
         assert_eq!(handle.join().await.unwrap(), (workers, 2));
+    }
+
+    #[wasm_bindgen_test]
+    async fn test_completed_local_task_is_finished() {
+        let (done_tx, done_rx) = oneshot::channel();
+        let handle = spawn_local(async move {
+            done_tx.send(()).ok();
+            1
+        });
+        assert!(!handle.is_finished());
+        done_rx.await.unwrap();
+        // The task completed in the poll that sent `done`; its output waits
+        // unread.
+        assert!(handle.is_finished());
+        assert_eq!(handle.join().await, Ok(1));
+    }
+
+    #[cfg(all(
+        target_feature = "atomics",
+        target_feature = "bulk-memory",
+        target_feature = "mutable-globals"
+    ))]
+    #[wasm_bindgen_test]
+    async fn test_completed_tasks_on_workers_are_finished() {
+        let task = spawn(async { 1 });
+        let blocking = spawn_blocking(|| 1);
+        // Their outputs wait unread.
+        let finished = holds_within_a_second(|| task.is_finished() && blocking.is_finished());
+        assert!(finished.await);
+        assert_eq!(task.join().await, Ok(1));
+        assert_eq!(blocking.join().await, Ok(1));
+    }
+
+    /// Whether `condition` holds within a second, checked again after each
+    /// millisecond.
+    #[cfg(all(
+        target_feature = "atomics",
+        target_feature = "bulk-memory",
+        target_feature = "mutable-globals"
+    ))]
+    async fn holds_within_a_second(condition: impl Fn() -> bool) -> bool {
+        let start = PERFORMANCE.with(|performance| performance.now());
+        while !condition() {
+            if PERFORMANCE.with(|performance| performance.now()) - start > 1000.0 {
+                return false;
+            }
+            time::sleep(Duration::from_millis(1)).await;
+        }
+        true
     }
 
     /// Panics, which under `panic = "abort"` traps the thread it runs on.

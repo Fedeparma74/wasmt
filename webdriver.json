@@ -1,0 +1,5 @@
+{
+  "goog:chromeOptions": {
+    "args": ["--js-flags=--expose-gc", "--enable-precise-memory-info"]
+  }
+}
