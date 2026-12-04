@@ -1,6 +1,18 @@
-use futures::future::{AbortHandle, Abortable};
+use futures::{
+    channel::oneshot,
+    future::{AbortHandle, Abortable},
+    task::AtomicWaker,
+};
 use js_sys::Promise;
-use std::future::Future;
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+};
 use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
 
 #[cfg(all(
@@ -31,11 +43,16 @@ pub fn spawn_blocking<T>(f: impl FnOnce() -> T + Send + 'static) -> blocking::Jo
 where
     T: Send + 'static,
 {
-    let (tx, rx) = futures::channel::oneshot::channel();
-    worker::spawn_blocking(move || {
-        tx.send(f()).ok();
-    });
-    blocking::JoinHandle { rx }
+    let (tx, rx) = oneshot::channel();
+    let state = Arc::new(TaskState::default());
+    let worker_state = state.clone();
+    worker::spawn_blocking(
+        move || {
+            tx.send(f()).ok();
+        },
+        move |panicked| worker_state.end(panicked),
+    );
+    blocking::JoinHandle { rx, state }
 }
 
 /// Runs `future` on a new Web Worker and returns a handle to its output.
@@ -93,20 +110,26 @@ where
         target_feature = "mutable-globals"
     ))]
     {
-        let (tx, rx) = futures::channel::oneshot::channel();
+        let (tx, rx) = oneshot::channel();
         let (abort_handle, abort_registration) = AbortHandle::new_pair();
-        worker::spawn(move || {
-            let future = Abortable::new(f(), abort_registration);
-            Box::pin(async move {
-                if let Ok(output) = future.await {
-                    tx.send(output).ok();
-                }
-            })
-        });
+        let state = Arc::new(TaskState::default());
+        let worker_state = state.clone();
+        worker::spawn(
+            move || {
+                let future = Abortable::new(f(), abort_registration);
+                Box::pin(async move {
+                    if let Ok(output) = future.await {
+                        tx.send(output).ok();
+                    }
+                })
+            },
+            move |panicked| worker_state.end(panicked),
+        );
         r#async::JoinHandle {
             abort_handle,
             aborted: false,
             rx,
+            state,
         }
     }
     #[cfg(not(all(
@@ -138,7 +161,7 @@ where
     F: Future + 'static,
     F::Output: 'static,
 {
-    let (tx, rx) = futures::channel::oneshot::channel();
+    let (tx, rx) = oneshot::channel();
     let (abort_handle, abort_registration) = AbortHandle::new_pair();
     let abortable_future = Abortable::new(future, abort_registration);
     wasm_bindgen_futures::spawn_local(async move {
@@ -150,6 +173,53 @@ where
         abort_handle,
         aborted: false,
         rx,
+        state: Arc::default(),
+    }
+}
+
+/// What a task shares with its handle, beside the channel of its output.
+#[derive(Default)]
+pub(crate) struct TaskState {
+    /// Set once the task's worker has stopped before the task completed.
+    panicked: AtomicBool,
+    /// The task's joiner, woken when `panicked` is set.
+    joiner: AtomicWaker,
+}
+
+impl TaskState {
+    /// Records how the task's worker ended: `panicked` if it stopped before the
+    /// task completed, which wakes the task's joiner.
+    #[cfg_attr(
+        not(all(
+            target_feature = "atomics",
+            target_feature = "bulk-memory",
+            target_feature = "mutable-globals"
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn end(&self, panicked: bool) {
+        if panicked {
+            self.panicked.store(true, Ordering::Release);
+            self.joiner.wake();
+        }
+    }
+
+    /// Polls for the task's output on `rx`: `None` once it can no longer come,
+    /// the task having been dropped or its worker having stopped first.
+    fn poll_output<T>(
+        &self,
+        rx: &mut oneshot::Receiver<T>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<T>> {
+        if let Poll::Ready(output) = Pin::new(rx).poll(cx) {
+            return Poll::Ready(output.ok());
+        }
+        self.joiner.register(cx.waker());
+        if self.panicked.load(Ordering::Acquire) {
+            Poll::Ready(None)
+        } else {
+            Poll::Pending
+        }
     }
 }
 
@@ -162,17 +232,26 @@ pub mod r#async {
         pub(crate) abort_handle: AbortHandle,
         pub(crate) aborted: bool,
         pub(crate) rx: futures::channel::oneshot::Receiver<T>,
+        pub(crate) state: Arc<TaskState>,
     }
 
     impl<T> JoinHandle<T> {
-        pub async fn join(self) -> Result<T, JoinError> {
-            self.rx.await.map_err(|_| {
-                if self.aborted {
+        /// Waits for the task's output.
+        ///
+        /// Ends with [`JoinError::Aborted`] once the task has been aborted
+        /// through this handle, and with [`JoinError::Panic`] once it cannot
+        /// complete. A panic on a worker stops that worker: the thread that
+        /// spawned the task learns so from the worker's last message, which it
+        /// handles in its event loop, so the join ends only once that thread
+        /// gets to it.
+        pub async fn join(mut self) -> Result<T, JoinError> {
+            std::future::poll_fn(|cx| self.state.poll_output(&mut self.rx, cx))
+                .await
+                .ok_or(if self.aborted {
                     JoinError::Aborted
                 } else {
                     JoinError::Panic
-                }
-            })
+                })
         }
 
         pub fn abort(&mut self) {
@@ -218,11 +297,19 @@ pub mod blocking {
 
     pub struct JoinHandle<T> {
         pub(crate) rx: futures::channel::oneshot::Receiver<T>,
+        pub(crate) state: Arc<TaskState>,
     }
 
     impl<T> JoinHandle<T> {
-        pub async fn join(self) -> Result<T, JoinError> {
-            self.rx.await.map_err(|_| JoinError::Panic)
+        /// Waits for the task's result.
+        ///
+        /// Ends with [`JoinError::Panic`] once the task cannot complete, as
+        /// [`r#async::JoinHandle::join`](super::r#async::JoinHandle::join)
+        /// does.
+        pub async fn join(mut self) -> Result<T, JoinError> {
+            std::future::poll_fn(|cx| self.state.poll_output(&mut self.rx, cx))
+                .await
+                .ok_or(JoinError::Panic)
         }
 
         pub fn is_finished(&self) -> bool {
@@ -231,9 +318,13 @@ pub mod blocking {
     }
 }
 
+/// Why a task's join ends without its output.
 #[derive(PartialEq)]
 pub enum JoinError {
+    /// The task was aborted through its handle.
     Aborted,
+    /// The task cannot complete: it panicked, or its worker stopped first, as
+    /// it does when another task on it panics or when it fails to start.
     Panic,
 }
 
@@ -349,6 +440,128 @@ mod tests {
             target_feature = "mutable-globals"
         ));
         assert_eq!(handle.join().await.unwrap(), (workers, 2));
+    }
+
+    /// Panics, which under `panic = "abort"` traps the thread it runs on.
+    #[cfg(all(
+        target_feature = "atomics",
+        target_feature = "bulk-memory",
+        target_feature = "mutable-globals"
+    ))]
+    fn panicking() -> u32 {
+        panic!("this task panics")
+    }
+
+    /// The output of `join`, or `None` if it has not ended within a second,
+    /// and the milliseconds it took.
+    #[cfg(all(
+        target_feature = "atomics",
+        target_feature = "bulk-memory",
+        target_feature = "mutable-globals"
+    ))]
+    async fn within_a_second<T>(
+        join: impl Future<Output = Result<T, JoinError>>,
+    ) -> (Option<Result<T, JoinError>>, f64) {
+        use futures::future::{Either, select};
+
+        let start = PERFORMANCE.with(|performance| performance.now());
+        let output = match select(
+            std::pin::pin!(join),
+            std::pin::pin!(time::sleep(Duration::from_secs(1))),
+        )
+        .await
+        {
+            Either::Left((output, _)) => Some(output),
+            Either::Right(_) => None,
+        };
+        let took = PERFORMANCE.with(|performance| performance.now()) - start;
+        web_sys::console::log_1(&format!("the join ended after {took:.1} ms").into());
+        (output, took)
+    }
+
+    #[cfg(all(
+        target_feature = "atomics",
+        target_feature = "bulk-memory",
+        target_feature = "mutable-globals"
+    ))]
+    #[wasm_bindgen_test]
+    async fn test_panic_ends_the_join() {
+        let handle = spawn(async { panicking() });
+        let (output, _) = within_a_second(handle.join()).await;
+        assert_eq!(output, Some(Err(JoinError::Panic)));
+    }
+
+    #[cfg(all(
+        target_feature = "atomics",
+        target_feature = "bulk-memory",
+        target_feature = "mutable-globals"
+    ))]
+    #[wasm_bindgen_test]
+    async fn test_panic_after_an_await_ends_the_join() {
+        let handle = spawn_pinned(|| async {
+            time::sleep(Duration::from_millis(10)).await;
+            panicking()
+        });
+        let (output, _) = within_a_second(handle.join()).await;
+        assert_eq!(output, Some(Err(JoinError::Panic)));
+    }
+
+    #[cfg(all(
+        target_feature = "atomics",
+        target_feature = "bulk-memory",
+        target_feature = "mutable-globals"
+    ))]
+    #[wasm_bindgen_test]
+    async fn test_panic_building_a_pinned_task_ends_the_join() {
+        let handle = spawn_pinned(|| std::future::ready(panicking()));
+        let (output, _) = within_a_second(handle.join()).await;
+        assert_eq!(output, Some(Err(JoinError::Panic)));
+    }
+
+    #[cfg(all(
+        target_feature = "atomics",
+        target_feature = "bulk-memory",
+        target_feature = "mutable-globals"
+    ))]
+    #[wasm_bindgen_test]
+    async fn test_panic_beside_the_task_ends_the_join() {
+        // A task on the same worker panics: the worker stops, and the task with it.
+        let handle = spawn(async {
+            spawn_local(async { panicking() });
+            std::future::pending::<u32>().await
+        });
+        let (output, _) = within_a_second(handle.join()).await;
+        assert_eq!(output, Some(Err(JoinError::Panic)));
+    }
+
+    #[cfg(all(
+        target_feature = "atomics",
+        target_feature = "bulk-memory",
+        target_feature = "mutable-globals"
+    ))]
+    #[wasm_bindgen_test]
+    async fn test_panic_in_a_blocking_task_ends_the_join() {
+        let handle = spawn_blocking(panicking);
+        let (output, _) = within_a_second(handle.join()).await;
+        assert_eq!(output, Some(Err(JoinError::Panic)));
+    }
+
+    #[cfg(all(
+        target_feature = "atomics",
+        target_feature = "bulk-memory",
+        target_feature = "mutable-globals"
+    ))]
+    #[wasm_bindgen_test]
+    async fn test_panic_in_a_task_in_a_task_ends_only_its_join() {
+        // The inner worker stops; the outer one, which spawned it, goes on.
+        let handle = spawn_pinned(|| async {
+            let inner = spawn(async { panicking() });
+            let inner = inner.join().await;
+            time::sleep(Duration::from_millis(50)).await;
+            inner
+        });
+        let (output, _) = within_a_second(handle.join()).await;
+        assert_eq!(output, Some(Ok(Err(JoinError::Panic))));
     }
 
     #[wasm_bindgen_test]

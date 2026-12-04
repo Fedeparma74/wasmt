@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
-use wasm_bindgen::prelude::{JsValue, wasm_bindgen};
+use wasm_bindgen::prelude::{Closure, JsValue, wasm_bindgen};
 
 #[wasm_bindgen(module = "/workerSpawner.js")]
 extern "C" {
@@ -13,6 +13,7 @@ extern "C" {
         memory: &JsValue,
         ptr: u32,
         is_async: bool,
+        on_end: &JsValue,
     ) -> Result<web_sys::Worker, JsValue>;
 }
 
@@ -29,7 +30,12 @@ type BlockingJob = Box<dyn FnOnce() + Send>;
 /// moves to the worker, so it is [`Send`]; the future it builds stays there.
 type AsyncJob = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()>>> + Send>;
 
-pub fn spawn_blocking(f: impl FnOnce() + Send + 'static) -> web_sys::Worker {
+/// Spawns a worker that runs `f`. `on_end` is called on this thread once the
+/// worker has ended, with `true` if it stopped before `f` returned.
+pub fn spawn_blocking(
+    f: impl FnOnce() + Send + 'static,
+    on_end: impl FnOnce(bool) + 'static,
+) -> web_sys::Worker {
     // 1. Prepare the pointer to the work to be executed
     //    Double-boxing because `dyn FnOnce` is unsized and so `Box<dyn FnOnce()>` has
     //    an undefined layout (although I think in practice its a pointer and a length?).
@@ -44,7 +50,8 @@ pub fn spawn_blocking(f: impl FnOnce() + Send + 'static) -> web_sys::Worker {
     //    and send the initial data. 'catch' in #[wasm_bindgen] intercepts JS errors
     //    and converts them to JsValue errors in Rust.
     //    If the worker creation or message sending fails, we need to clean up the pointer.
-    match spawn_worker_and_send_data(&module_val, &memory_val, ptr as u32, false) {
+    let on_end = Closure::once_into_js(on_end);
+    match spawn_worker_and_send_data(&module_val, &memory_val, ptr as u32, false, &on_end) {
         Ok(worker) => worker,
         Err(err) => {
             // If the worker couldn't be created or the message couldn't be sent,
@@ -59,8 +66,12 @@ pub fn spawn_blocking(f: impl FnOnce() + Send + 'static) -> web_sys::Worker {
     }
 }
 
+/// Spawns a worker that runs the future `build` makes there. `on_end` is called
+/// on this thread once the worker has ended, with `true` if it stopped before
+/// the future completed.
 pub fn spawn(
     build: impl FnOnce() -> Pin<Box<dyn Future<Output = ()>>> + Send + 'static,
+    on_end: impl FnOnce(bool) + 'static,
 ) -> web_sys::Worker {
     // 1. Prepare the pointer to the work to be executed
     let ptr = Box::into_raw(Box::new(Box::new(build) as AsyncJob));
@@ -74,7 +85,8 @@ pub fn spawn(
     //    and send the initial data. 'catch' in #[wasm_bindgen] intercepts JS errors
     //    and converts them to JsValue errors in Rust.
     //    If the worker creation or message sending fails, we need to clean up the pointer.
-    match spawn_worker_and_send_data(&module_val, &memory_val, ptr as u32, true) {
+    let on_end = Closure::once_into_js(on_end);
+    match spawn_worker_and_send_data(&module_val, &memory_val, ptr as u32, true, &on_end) {
         Ok(worker) => worker,
         Err(err) => {
             // If the worker couldn't be created or the message couldn't be sent,
@@ -112,11 +124,14 @@ mod tests {
 
     #[wasm_bindgen_test]
     fn test_spawn() {
-        let worker = spawn(|| {
-            Box::pin(async {
-                assert!(js_sys::global().dyn_into::<WorkerGlobalScope>().is_ok());
-            })
-        });
+        let worker = spawn(
+            || {
+                Box::pin(async {
+                    assert!(js_sys::global().dyn_into::<WorkerGlobalScope>().is_ok());
+                })
+            },
+            |_| {},
+        );
 
         assert!(worker.is_object());
         assert!(worker.to_string().as_string().unwrap().contains("Worker"));
@@ -126,9 +141,12 @@ mod tests {
 
     #[wasm_bindgen_test]
     fn test_spawn_blocking() {
-        let worker = spawn_blocking(|| {
-            assert!(js_sys::global().dyn_into::<WorkerGlobalScope>().is_ok());
-        });
+        let worker = spawn_blocking(
+            || {
+                assert!(js_sys::global().dyn_into::<WorkerGlobalScope>().is_ok());
+            },
+            |_| {},
+        );
 
         assert!(worker.is_object());
         assert!(worker.to_string().as_string().unwrap().contains("Worker"));
