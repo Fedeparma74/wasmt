@@ -145,6 +145,10 @@ where
 ///
 /// The future runs on this thread's event loop, through `wasm_bindgen_futures`,
 /// so it need not be [`Send`].
+///
+/// If this thread ends in a trap, a join of the task awaited on another thread
+/// never completes: only a task on a worker of its own is reported when its
+/// worker ends.
 pub fn spawn_local<F>(future: F) -> r#async::JoinHandle<F::Output>
 where
     F: Future + 'static,
